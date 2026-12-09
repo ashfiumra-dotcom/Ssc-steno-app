@@ -10,6 +10,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Generate App Project Files
+        run: |
+          bash part1.sh
+          bash part2.sh
       - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
