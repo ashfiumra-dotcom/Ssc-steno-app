@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 mkdir -p app/src/main/res/{drawable,mipmap-anydpi-v26,values,xml}
-mkdir -p app/src/main/java/com/sscsteno/simulator/{data,eval,model,ocr,pdf,tts,ui}
+mkdir -p app/src/main/java/com/sscsteno/simulator/{audio,data,eval,model,ocr,pdf,tts,ui,youtube}
 
 cat << 'F' > settings.gradle.kts
 pluginManagement {
@@ -45,8 +45,8 @@ android {
         applicationId = "com.sscsteno.simulator"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "2.0.0"
+        versionCode = 2
+        versionName = "2.1.0"
     }
     buildTypes {
         release {
@@ -85,6 +85,8 @@ cat << 'F' > app/src/main/AndroidManifest.xml
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.INTERNET" />
     <queries>
         <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
     </queries>
@@ -182,6 +184,8 @@ enum class TimerMode(val label: String) { STOPWATCH("Stopwatch"), COUNTDOWN("Cou
 
 enum class SourceMode(val label: String) {
     IMAGE_OCR("Image to Dictation (OCR)"),
+    VOICE_RECORDING("Record / Audio"),
+    YOUTUBE_LINK("YouTube Link"),
     CUSTOM_TEXT("Custom Passage"),
     SAMPLE_PASSAGE("SSC Sample Passage")
 }
@@ -191,6 +195,15 @@ enum class DictationStatus { IDLE, SPEAKING, PAUSED, COMPLETED }
 data class OcrPageResult(
     val id: String, val uriString: String, val extractedText: String,
     val paragraphCount: Int, val wordCount: Int
+)
+
+data class RecordedAudioItem(
+    val id: String, val displayName: String, val filePath: String, val durationSec: Int
+)
+
+data class AudioPlaybackState(
+    val isPlaying: Boolean = false, val positionMs: Long = 0L,
+    val durationMs: Long = 0L, val speed: Float = 1.0f
 )
 
 data class VoiceOption(
@@ -222,7 +235,8 @@ data class EvaluationResult(
     val correctWords: Int, val wrongWords: Int, val missingWords: Int, val extraWords: Int,
     val errorPercentage: Double, val accuracyPercentage: Double,
     val grossWpm: Double, val netWpm: Double,
-    val originalText: String, val typedText: String, val diffTokens: List<DiffToken>
+    val originalText: String, val typedText: String, val diffTokens: List<DiffToken>,
+    val hasTranscript: Boolean = originalText.isNotBlank()
 )
 F
 
@@ -295,8 +309,22 @@ object EvaluationEngine {
         language: DictationLanguage, sourceMode: SourceMode, selectedWpm: Int,
         dictationDurationSec: Int, typingDurationSec: Int
     ): EvaluationResult {
-        val refTokens = tokenize(originalText)
         val hypTokens = tokenize(typedText)
+        val mins = typingDurationSec.coerceAtLeast(1) / 60.0
+        if (originalText.isBlank()) {
+            return EvaluationResult(
+                timestampMillis = System.currentTimeMillis(), preset = preset, language = language,
+                sourceMode = sourceMode, selectedWpm = selectedWpm,
+                dictationDurationSec = dictationDurationSec, typingDurationSec = typingDurationSec,
+                totalWordsDictated = 0, totalWordsTyped = hypTokens.size,
+                correctWords = 0, wrongWords = 0, missingWords = 0, extraWords = 0,
+                errorPercentage = 0.0, accuracyPercentage = 0.0,
+                grossWpm = hypTokens.size / mins, netWpm = 0.0,
+                originalText = "", typedText = typedText, diffTokens = emptyList(), hasTranscript = false
+            )
+        }
+
+        val refTokens = tokenize(originalText)
         val n = refTokens.size; val m = hypTokens.size
         val cols = m + 1
         val dp = IntArray((n + 1) * cols)
@@ -334,7 +362,6 @@ object EvaluationEngine {
         val totalErrors = wrong + missing + extra
         val errorPct = if (totalDictated > 0) (totalErrors.toDouble() / totalDictated) * 100.0 else 0.0
         val accuracyPct = if (totalDictated > 0) (correct.toDouble() / totalDictated) * 100.0 else 0.0
-        val mins = typingDurationSec.coerceAtLeast(1) / 60.0
         return EvaluationResult(
             timestampMillis = System.currentTimeMillis(), preset = preset, language = language,
             sourceMode = sourceMode, selectedWpm = selectedWpm,
@@ -343,7 +370,7 @@ object EvaluationEngine {
             correctWords = correct, wrongWords = wrong, missingWords = missing, extraWords = extra,
             errorPercentage = errorPct, accuracyPercentage = accuracyPct,
             grossWpm = totalTyped / mins, netWpm = (totalTyped - totalErrors).coerceAtLeast(0) / mins,
-            originalText = originalText, typedText = typedText, diffTokens = aligned
+            originalText = originalText, typedText = typedText, diffTokens = aligned, hasTranscript = true
         )
     }
 
@@ -420,4 +447,4 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, "ssc_steno.db"
     fun deleteHistoryItem(id: Long) { writableDatabase.delete("test_history", "id = ?", arrayOf(id.toString())) }
 }
 F
-echo "PART 1 DONE!"
+echo "PART 1 UPDATED!"
