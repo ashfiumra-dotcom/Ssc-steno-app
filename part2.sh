@@ -241,6 +241,312 @@ class WpmDictationEngine(context: Context) : TextToSpeech.OnInitListener {
 }
 F
 
+cat << 'F' > app/src/main/java/com/sscsteno/simulator/audio/VoiceRecorderAndPlayer.kt
+package com.sscsteno.simulator.audio
+
+import android.content.Context
+import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
+import android.media.MediaRecorder
+import android.net.Uri
+import android.os.Build
+import android.provider.OpenableColumns
+import com.sscsteno.simulator.model.AudioPlaybackState
+import com.sscsteno.simulator.model.RecordedAudioItem
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.*
+
+class VoiceRecorderManager(private val context: Context) {
+    private val recDir = File(context.filesDir, "recordings").apply { mkdirs() }
+    private var recorder: MediaRecorder? = null
+    private var activeFile: File? = null
+
+    fun startRecording() {
+        stopRecording()
+        val stamp = SimpleDateFormat("ddMMM_HHmmss", Locale.getDefault()).format(Date())
+        val file = File(recDir, "Voice_$stamp.m4a")
+        activeFile = file
+        val rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context) else @Suppress("DEPRECATION") MediaRecorder()
+        rec.apply {
+            setAudioSource(MediaRecorder.AudioSource.MIC)
+            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            setAudioEncodingBitRate(128_000)
+            setAudioSamplingRate(44_100)
+            setOutputFile(file.absolutePath)
+            prepare()
+            start()
+        }
+        recorder = rec
+    }
+
+    fun stopRecording(): RecordedAudioItem? {
+        val rec = recorder ?: return null
+        val file = activeFile
+        recorder = null; activeFile = null
+        try { rec.stop() } catch (_: Exception) { file?.delete(); return null } finally {
+            try { rec.reset() } catch (_: Exception) {}
+            try { rec.release() } catch (_: Exception) {}
+        }
+        return file?.takeIf { it.exists() && it.length() > 0 }?.let {
+            RecordedAudioItem(it.name, it.nameWithoutExtension, it.absolutePath, getDurationSec(it.absolutePath))
+        }
+    }
+
+    fun importAudioUri(uri: Uri): RecordedAudioItem? {
+        val name = queryName(uri).replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val dest = File(recDir, "Imp_${System.currentTimeMillis()}_$name")
+        context.contentResolver.openInputStream(uri)?.use { input -> dest.outputStream().use { input.copyTo(it) } } ?: return null
+        if (!dest.exists() || dest.length() == 0L) return null
+        return RecordedAudioItem(dest.name, dest.nameWithoutExtension, dest.absolutePath, getDurationSec(dest.absolutePath))
+    }
+
+    fun loadRecordings(): List<RecordedAudioItem> =
+        recDir.listFiles()?.filter { it.isFile && it.length() > 0 }?.sortedByDescending { it.lastModified() }
+            ?.map { RecordedAudioItem(it.name, it.nameWithoutExtension, it.absolutePath, getDurationSec(it.absolutePath)) }.orEmpty()
+
+    fun deleteRecording(path: String) { runCatching { File(path).delete() } }
+
+    private fun queryName(uri: Uri): String {
+        context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && c.moveToFirst()) return c.getString(idx) ?: "audio.m4a"
+        }
+        return "audio.m4a"
+    }
+
+    private fun getDurationSec(path: String): Int {
+        val mmr = MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(path)
+            ((mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) / 1000L).toInt()
+        } catch (_: Exception) { 0 } finally { try { mmr.release() } catch (_: Exception) {} }
+    }
+}
+
+class AudioFileDictationPlayer {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var mediaPlayer: MediaPlayer? = null
+    private var tickerJob: Job? = null
+    private var speed = 1.0f
+    private val _state = MutableStateFlow(AudioPlaybackState())
+    val state: StateFlow<AudioPlaybackState> = _state.asStateFlow()
+
+    fun prepare(filePath: String, initialSpeed: Float) {
+        release(); speed = initialSpeed
+        val mp = MediaPlayer().apply {
+            setDataSource(filePath); prepare()
+            setOnCompletionListener { tickerJob?.cancel(); _state.update { it.copy(isPlaying = false, positionMs = duration.toLong()) } }
+        }
+        mediaPlayer = mp
+        _state.value = AudioPlaybackState(false, 0L, mp.duration.toLong(), speed)
+    }
+
+    fun playOrResume(onStarted: () -> Unit) {
+        val mp = mediaPlayer ?: return
+        if (mp.isPlaying) return
+        applySpeed(mp, speed); mp.start(); onStarted(); startTicker()
+    }
+
+    fun pause() {
+        val mp = mediaPlayer ?: return
+        if (mp.isPlaying) mp.pause()
+        tickerJob?.cancel()
+        _state.update { it.copy(isPlaying = false, positionMs = mp.currentPosition.toLong()) }
+    }
+
+    fun rewindSeconds(sec: Int) {
+        val mp = mediaPlayer ?: return
+        val target = (mp.currentPosition - sec * 1000).coerceAtLeast(0)
+        mp.seekTo(target); _state.update { it.copy(positionMs = target.toLong()) }
+    }
+
+    fun restart(onStarted: () -> Unit) {
+        val mp = mediaPlayer ?: return
+        mp.seekTo(0); applySpeed(mp, speed); mp.start(); onStarted(); startTicker()
+    }
+
+    fun stop() {
+        val mp = mediaPlayer ?: return
+        if (mp.isPlaying) mp.pause()
+        mp.seekTo(0); tickerJob?.cancel()
+        _state.update { it.copy(isPlaying = false, positionMs = 0L) }
+    }
+
+    fun setSpeed(newSpeed: Float) {
+        speed = newSpeed; mediaPlayer?.let { if (it.isPlaying) applySpeed(it, speed) }
+        _state.update { it.copy(speed = speed) }
+    }
+
+    private fun applySpeed(mp: MediaPlayer, spd: Float) { runCatching { mp.playbackParams = mp.playbackParams.setSpeed(spd) } }
+
+    private fun startTicker() {
+        tickerJob?.cancel()
+        tickerJob = scope.launch {
+            while (true) {
+                val mp = mediaPlayer ?: break
+                _state.update { it.copy(isPlaying = mp.isPlaying, positionMs = mp.currentPosition.toLong(), durationMs = mp.duration.toLong()) }
+                if (!mp.isPlaying) break
+                delay(250L)
+            }
+        }
+    }
+
+    fun release() { tickerJob?.cancel(); tickerJob = null; mediaPlayer?.runCatching { stop(); release() }; mediaPlayer = null }
+}
+F
+
+cat << 'F' > app/src/main/java/com/sscsteno/simulator/youtube/YouTubeHelper.kt
+package com.sscsteno.simulator.youtube
+
+import android.annotation.SuppressLint
+import android.os.Handler
+import android.os.Looper
+import android.view.ViewGroup
+import android.webkit.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+
+object YouTubeUrlParser {
+    private val patterns = listOf(
+        Regex("(?:v=|/v/|/embed/|/shorts/|/live/|youtu\\.be/)([A-Za-z0-9_-]{11})"),
+        Regex("^([A-Za-z0-9_-]{11})$")
+    )
+    fun extractVideoId(input: String): String? {
+        val trimmed = input.trim()
+        for (p in patterns) {
+            val m = p.find(trimmed)
+            if (m != null) return m.groupValues[1]
+        }
+        return null
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun YouTubeDictationPlayer(
+    videoId: String,
+    playbackSpeed: Float,
+    examLocked: Boolean,
+    onStartedPlaying: () -> Unit
+) {
+    val context = LocalContext.current
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var playerErrorMsg by remember { mutableStateOf<String?>(null) }
+    var isPlaying by remember { mutableStateOf(false) }
+
+    val baseOrigin = "https://${context.packageName}"
+    val html = remember(videoId, baseOrigin) {
+        """
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <meta name="referrer" content="strict-origin-when-cross-origin">
+            <style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;background:#000;border:0;overflow:hidden;}</style>
+        </head>
+        <body>
+            <iframe id="player"
+                src="https://www.youtube.com/embed/$videoId?enablejsapi=1&playsinline=1&rel=0&modestbranding=1&origin=$baseOrigin"
+                allow="autoplay; encrypted-media; picture-in-picture"
+                referrerpolicy="strict-origin-when-cross-origin"
+                allowfullscreen></iframe>
+            <script src="https://www.youtube.com/iframe_api"></script>
+            <script>
+                var player;
+                function onYouTubeIframeAPIReady() {
+                    player = new YT.Player('player', {
+                        events: {
+                            onStateChange: function(e) { AndroidYT.onStateChanged(e.data); },
+                            onError: function(e) { AndroidYT.onErrorCode(e.data); }
+                        }
+                    });
+                }
+                function ytPlay() { if (player && player.playVideo) player.playVideo(); }
+                function ytPause() { if (player && player.pauseVideo) player.pauseVideo(); }
+                function ytRestart() { if (player && player.seekTo) { player.seekTo(0, true); player.playVideo(); } }
+                function ytSeekBy(sec) { if (player && player.getCurrentTime) player.seekTo(Math.max(0, player.getCurrentTime() + sec), true); }
+                function ytSetSpeed(spd) { if (player && player.setPlaybackRate) player.setPlaybackRate(spd); }
+            </script>
+        </body>
+        </html>
+        """.trimIndent()
+    }
+
+    LaunchedEffect(playbackSpeed, webViewRef) {
+        webViewRef?.evaluateJavascript("ytSetSpeed($playbackSpeed);", null)
+    }
+
+    DisposableEffect(Unit) { onDispose { webViewRef?.destroy() } }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        AndroidView(
+            modifier = Modifier.fillMaxWidth().height(185.dp).clip(RoundedCornerShape(10.dp)),
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.mediaPlaybackRequiresUserGesture = false
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    CookieManager.getInstance().setAcceptCookie(true)
+                    webChromeClient = WebChromeClient()
+                    webViewClient = WebViewClient()
+                    addJavascriptInterface(object {
+                        @JavascriptInterface
+                        fun onStateChanged(state: Int) {
+                            mainHandler.post {
+                                isPlaying = (state == 1)
+                                if (state == 1) {
+                                    playerErrorMsg = null
+                                    evaluateJavascript("ytSetSpeed($playbackSpeed);", null)
+                                    onStartedPlaying()
+                                }
+                            }
+                        }
+                        @JavascriptInterface
+                        fun onErrorCode(code: Int) {
+                            mainHandler.post {
+                                playerErrorMsg = when (code) {
+                                    101, 150, 153 -> "Is video ke owner ne external apps me playback lock (Error $code) kiya hai. Koi aur video link try karein."
+                                    else -> "YouTube error ($code). Internet ya link check karein."
+                                }
+                            }
+                        }
+                    }, "AndroidYT")
+                    loadDataWithBaseURL("$baseOrigin/", html, "text/html", "UTF-8", null)
+                    webViewRef = this
+                }
+            }
+        )
+        playerErrorMsg?.let { Text(it, color = Color(0xFFB91C1C), fontSize = 11.sp) }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = { webViewRef?.evaluateJavascript(if (isPlaying) "ytPause();" else "ytPlay();", null) },
+                enabled = !isPlaying || !examLocked,
+                modifier = Modifier.weight(1f)
+            ) { Text(if (isPlaying) "Pause" else "Play Video Audio") }
+            OutlinedButton(onClick = { webViewRef?.evaluateJavascript("ytSeekBy(-5);", null) }, enabled = !examLocked) { Text("-5s") }
+            OutlinedButton(onClick = { webViewRef?.evaluateJavascript("ytSeekBy(-15);", null) }, enabled = !examLocked) { Text("-15s") }
+            OutlinedButton(onClick = { webViewRef?.evaluateJavascript("ytRestart();", null) }, enabled = !examLocked) { Text("Restart") }
+        }
+    }
+}
+F
+
 cat << 'F' > app/src/main/java/com/sscsteno/simulator/pdf/PdfExporter.kt
 package com.sscsteno.simulator.pdf
 
@@ -271,55 +577,62 @@ class PdfExporter(private val context: Context) {
         try {
             var pageNum = 1
             var page = doc.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, pageNum).create())
-            val canvas = page.canvas
-            var y = margin
+            val canvas = page.canvas; var y = margin
             val titleP = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0F172A"); textSize = 18f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD) }
             val subP = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#475569"); textSize = 10f }
             val secP = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1E293B"); textSize = 13f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD) }
             val bodyP = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1E293B"); textSize = 10.5f }
             val dateStr = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(result.timestampMillis))
             canvas.drawText("SSC Stenographer Skill Test - Evaluation Report", margin, y + 18f, titleP); y += 28f
-            canvas.drawText("Date: $dateStr  |  Preset: ${result.preset.title}  |  ${result.language.label}", margin, y + 10f, subP); y += 24f
+            canvas.drawText("Date: $dateStr  |  ${result.sourceMode.label}  |  ${result.language.label}", margin, y + 10f, subP); y += 24f
             canvas.drawText("Performance Summary", margin, y + 13f, secP); y += 20f
-            listOf(
+
+            val summaryPairs = if (!result.hasTranscript) listOf(
+                "Mode: Audio-Only Practice" to "Typing Duration: ${fmt(result.typingDurationSec)}",
+                "Total Words Typed: ${result.totalWordsTyped}" to "Gross WPM: ${"%.1f".format(result.grossWpm)} WPM"
+            ) else listOf(
                 "Selected Speed: ${result.selectedWpm} WPM" to "Dictation Duration: ${fmt(result.dictationDurationSec)}",
                 "Typing Duration: ${fmt(result.typingDurationSec)}" to "Total Words Dictated: ${result.totalWordsDictated}",
                 "Total Words Typed: ${result.totalWordsTyped}" to "Correct Words: ${result.correctWords}",
                 "Wrong Words: ${result.wrongWords}" to "Missing Words: ${result.missingWords}",
                 "Extra Words: ${result.extraWords}" to "Error %: ${"%.2f".format(result.errorPercentage)}%",
                 "Accuracy %: ${"%.2f".format(result.accuracyPercentage)}%" to "Gross: ${"%.1f".format(result.grossWpm)} | Net: ${"%.1f".format(result.netWpm)} WPM"
-            ).forEach { (l, r) ->
-                canvas.drawText(l, margin, y + 11f, bodyP)
-                canvas.drawText(r, margin + contentW / 2f, y + 11f, bodyP); y += 16f
+            )
+            summaryPairs.forEach { (l, r) ->
+                canvas.drawText(l, margin, y + 11f, bodyP); canvas.drawText(r, margin + contentW / 2f, y + 11f, bodyP); y += 16f
             }
             y += 14f
-            canvas.drawText("Highlighted Mistake Analysis", margin, y + 13f, secP); y += 18f
-            canvas.drawText("Red = Wrong [typed != expected] | Amber = Missing | Purple = Extra", margin, y + 10f, subP); y += 18f
-
-            val sb = SpannableStringBuilder()
-            result.diffTokens.forEach { t ->
-                val s = sb.length
-                when (t.status) {
-                    DiffStatus.CORRECT -> sb.append(t.actual ?: t.expected ?: "")
-                    DiffStatus.WRONG -> {
-                        val txt = "[${t.actual} ≠ ${t.expected}]"; sb.append(txt)
-                        sb.setSpan(ForegroundColorSpan(Color.parseColor("#B91C1C")), s, s + txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        sb.setSpan(BackgroundColorSpan(Color.parseColor("#FEE2E2")), s, s + txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            val bodySb = SpannableStringBuilder()
+            if (!result.hasTranscript) {
+                canvas.drawText("Typed Transcription", margin, y + 13f, secP); y += 20f
+                bodySb.append(result.typedText.ifBlank { "(No text typed)" })
+            } else {
+                canvas.drawText("Highlighted Mistake Analysis", margin, y + 13f, secP); y += 18f
+                canvas.drawText("Red = Wrong [typed != expected] | Amber = Missing | Purple = Extra", margin, y + 10f, subP); y += 18f
+                result.diffTokens.forEach { t ->
+                    val s = bodySb.length
+                    when (t.status) {
+                        DiffStatus.CORRECT -> bodySb.append(t.actual ?: t.expected ?: "")
+                        DiffStatus.WRONG -> {
+                            val txt = "[${t.actual} ≠ ${t.expected}]"; bodySb.append(txt)
+                            bodySb.setSpan(ForegroundColorSpan(Color.parseColor("#B91C1C")), s, s + txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            bodySb.setSpan(BackgroundColorSpan(Color.parseColor("#FEE2E2")), s, s + txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        }
+                        DiffStatus.MISSING -> {
+                            val txt = "[missing: ${t.expected}]"; bodySb.append(txt)
+                            bodySb.setSpan(ForegroundColorSpan(Color.parseColor("#B45309")), s, s + txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            bodySb.setSpan(UnderlineSpan(), s, s + txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        }
+                        DiffStatus.EXTRA -> {
+                            val txt = t.actual ?: ""; bodySb.append(txt)
+                            bodySb.setSpan(ForegroundColorSpan(Color.parseColor("#7E22CE")), s, s + txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            bodySb.setSpan(StrikethroughSpan(), s, s + txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        }
                     }
-                    DiffStatus.MISSING -> {
-                        val txt = "[missing: ${t.expected}]"; sb.append(txt)
-                        sb.setSpan(ForegroundColorSpan(Color.parseColor("#B45309")), s, s + txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        sb.setSpan(UnderlineSpan(), s, s + txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    }
-                    DiffStatus.EXTRA -> {
-                        val txt = t.actual ?: ""; sb.append(txt)
-                        sb.setSpan(ForegroundColorSpan(Color.parseColor("#7E22CE")), s, s + txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        sb.setSpan(StrikethroughSpan(), s, s + txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    }
+                    bodySb.append(" ")
                 }
-                sb.append(" ")
             }
-            val layout = StaticLayout.Builder.obtain(sb, 0, sb.length, bodyP, contentW).setLineSpacing(4f, 1.15f).build()
+            val layout = StaticLayout.Builder.obtain(bodySb, 0, bodySb.length, bodyP, contentW).setLineSpacing(4f, 1.15f).build()
             drawPaginated(layout, page, y) {
                 doc.finishPage(page); pageNum++
                 page = doc.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, pageNum).create()); page.canvas
@@ -393,12 +706,15 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.sscsteno.simulator.audio.AudioFileDictationPlayer
+import com.sscsteno.simulator.audio.VoiceRecorderManager
 import com.sscsteno.simulator.data.LocalDatabase
 import com.sscsteno.simulator.eval.EvaluationEngine
 import com.sscsteno.simulator.model.*
 import com.sscsteno.simulator.ocr.OcrExtractor
 import com.sscsteno.simulator.pdf.PdfExporter
 import com.sscsteno.simulator.tts.WpmDictationEngine
+import com.sscsteno.simulator.youtube.YouTubeUrlParser
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import java.io.File
@@ -415,6 +731,12 @@ data class StenoUiState(
     val passageText: String = "", val typedText: String = "",
     val isTimerRunning: Boolean = false, val elapsedTypingSec: Int = 0, val countdownRemainingSec: Int = 50 * 60,
     val dictationProgress: DictationProgress = DictationProgress(),
+    val isRecordingAudio: Boolean = false, val recordingSeconds: Int = 0,
+    val savedRecordings: List<RecordedAudioItem> = emptyList(),
+    val selectedRecording: RecordedAudioItem? = null,
+    val audioPlaybackState: AudioPlaybackState = AudioPlaybackState(),
+    val mediaPlaybackSpeed: Float = 1.0f,
+    val youtubeUrlInput: String = "", val youtubeVideoId: String? = null,
     val lastResult: EvaluationResult? = null, val history: List<EvaluationResult> = emptyList(),
     val statusBanner: String? = null
 )
@@ -424,10 +746,13 @@ class StenoViewModel(application: Application) : AndroidViewModel(application) {
     private val db = LocalDatabase(context)
     private val ocrExtractor = OcrExtractor(context)
     private val dictationEngine = WpmDictationEngine(context)
+    private val voiceRecorder = VoiceRecorderManager(context)
+    private val audioPlayer = AudioFileDictationPlayer()
     private val pdfExporter = PdfExporter(context)
     private val _uiState = MutableStateFlow(StenoUiState())
     val uiState: StateFlow<StenoUiState> = _uiState.asStateFlow()
     private var timerJob: Job? = null
+    private var recTimerJob: Job? = null
     private var pendingCameraUri: Uri? = null
 
     init {
@@ -439,8 +764,9 @@ class StenoViewModel(application: Application) : AndroidViewModel(application) {
                 if (startT) startTypingTimer()
             }
         }
+        viewModelScope.launch { audioPlayer.state.collect { st -> _uiState.update { it.copy(audioPlaybackState = st) } } }
         viewModelScope.launch { dictationEngine.ttsError.collect { e -> if (e != null) _uiState.update { it.copy(statusBanner = e) } } }
-        loadHistory()
+        refreshRecordings(); loadHistory()
     }
 
     fun selectTab(tab: AppTab) = _uiState.update { it.copy(activeTab = tab, statusBanner = null) }
@@ -458,10 +784,15 @@ class StenoViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun selectVoice(name: String) { dictationEngine.configureLanguage(_uiState.value.language, name); _uiState.update { it.copy(selectedVoiceName = name) } }
     fun testVoice() = dictationEngine.testVoice(_uiState.value.language)
+
     fun selectSourceMode(mode: SourceMode) {
-        val s = if (mode == SourceMode.SAMPLE_PASSAGE) sampleFor(_uiState.value.language) else _uiState.value.passageText
-        _uiState.update { it.copy(sourceMode = mode, passageText = s) }
+        val prev = _uiState.value
+        val s = if (mode == SourceMode.SAMPLE_PASSAGE) sampleFor(prev.language)
+        else if (mode == SourceMode.YOUTUBE_LINK || mode == SourceMode.VOICE_RECORDING) ""
+        else prev.passageText
+        _uiState.update { it.copy(sourceMode = mode, passageText = s, statusBanner = null) }
     }
+
     fun selectPresetWpm(wpm: Int) = _uiState.update { it.copy(selectedWpm = wpm, isCustomWpm = false) }
     fun enableCustomWpm(input: String) {
         val d = input.filter { it.isDigit() }.take(3)
@@ -469,7 +800,68 @@ class StenoViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun selectTimerMode(mode: TimerMode) = _uiState.update { it.copy(timerMode = mode) }
     fun toggleExamLockReplay(enabled: Boolean) = _uiState.update { it.copy(examLockReplay = enabled) }
-    fun updatePassageText(text: String) = _uiState.update { it.copy(passageText = text) }
+
+    fun updatePassageText(text: String) {
+        val ytId = if (text.trim().startsWith("http") && (text.contains("youtu.be") || text.contains("youtube.com"))) {
+            YouTubeUrlParser.extractVideoId(text)
+        } else null
+        if (ytId != null && _uiState.value.sourceMode != SourceMode.YOUTUBE_LINK) {
+            _uiState.update { it.copy(sourceMode = SourceMode.YOUTUBE_LINK, youtubeUrlInput = text.trim(), youtubeVideoId = ytId, passageText = "") }
+        } else {
+            _uiState.update { it.copy(passageText = text) }
+        }
+    }
+
+    fun startVoiceRecording() {
+        runCatching { voiceRecorder.startRecording() }.onSuccess {
+            _uiState.update { it.copy(isRecordingAudio = true, recordingSeconds = 0, statusBanner = null) }
+            recTimerJob?.cancel()
+            recTimerJob = viewModelScope.launch { while (true) { delay(1000L); _uiState.update { it.copy(recordingSeconds = it.recordingSeconds + 1) } } }
+        }.onFailure { e -> _uiState.update { it.copy(statusBanner = "Mic error: ${e.localizedMessage}") } }
+    }
+
+    fun stopVoiceRecording() {
+        recTimerJob?.cancel(); recTimerJob = null
+        val item = voiceRecorder.stopRecording()
+        refreshRecordings()
+        _uiState.update { it.copy(isRecordingAudio = false, selectedRecording = item ?: it.selectedRecording) }
+    }
+
+    fun selectRecording(item: RecordedAudioItem) = _uiState.update { it.copy(selectedRecording = item) }
+    fun deleteRecording(item: RecordedAudioItem) {
+        voiceRecorder.deleteRecording(item.filePath); refreshRecordings()
+        if (_uiState.value.selectedRecording?.id == item.id) _uiState.update { it.copy(selectedRecording = null) }
+    }
+
+    fun onAudioFileImported(uri: Uri?) {
+        if (uri == null) return
+        viewModelScope.launch {
+            val item = withContext(Dispatchers.IO) { voiceRecorder.importAudioUri(uri) }
+            refreshRecordings()
+            if (item != null) _uiState.update { it.copy(selectedRecording = item, sourceMode = SourceMode.VOICE_RECORDING, statusBanner = "Audio imported: ${item.displayName}") }
+            else _uiState.update { it.copy(statusBanner = "Could not read selected audio file.") }
+        }
+    }
+
+    private fun refreshRecordings() {
+        val list = voiceRecorder.loadRecordings()
+        _uiState.update { it.copy(savedRecordings = list, selectedRecording = it.selectedRecording ?: list.firstOrNull()) }
+    }
+
+    fun setMediaPlaybackSpeed(spd: Float) { audioPlayer.setSpeed(spd); _uiState.update { it.copy(mediaPlaybackSpeed = spd) } }
+
+    fun updateYoutubeUrl(url: String) {
+        _uiState.update { it.copy(youtubeUrlInput = url, youtubeVideoId = YouTubeUrlParser.extractVideoId(url)) }
+    }
+
+    fun playOrPauseAudio() {
+        if (_uiState.value.audioPlaybackState.isPlaying) { audioPlayer.pause(); pauseTypingTimer() }
+        else audioPlayer.playOrResume { startTypingTimer() }
+    }
+    fun rewindAudio(sec: Int) = audioPlayer.rewindSeconds(sec)
+    fun restartAudio() = audioPlayer.restart { startTypingTimer() }
+    fun stopAudio() = audioPlayer.stop()
+    fun onYoutubePlaybackStarted() = startTypingTimer()
 
     fun createCameraCaptureUri(): Uri {
         val dir = File(context.cacheDir, "captures").apply { mkdirs() }
@@ -499,14 +891,35 @@ class StenoViewModel(application: Application) : AndroidViewModel(application) {
     fun clearOcrPages() = _uiState.update { it.copy(ocrPages = emptyList(), passageText = "") }
 
     fun beginPracticeSession() {
-        val text = _uiState.value.passageText.trim()
-        if (text.isEmpty()) { _uiState.update { it.copy(statusBanner = "Please scan or enter a passage first.") }; return }
+        var s = _uiState.value
+        val fallbackYt = if (s.sourceMode != SourceMode.YOUTUBE_LINK && s.passageText.trim().let { it.contains("youtu.be") || it.contains("youtube.com") }) {
+            YouTubeUrlParser.extractVideoId(s.passageText)
+        } else null
+        if (fallbackYt != null) {
+            s = s.copy(sourceMode = SourceMode.YOUTUBE_LINK, youtubeUrlInput = s.passageText.trim(), youtubeVideoId = fallbackYt, passageText = "")
+            _uiState.value = s
+        }
+
+        when (s.sourceMode) {
+            SourceMode.VOICE_RECORDING -> {
+                val rec = s.selectedRecording
+                if (rec == null) { _uiState.update { it.copy(statusBanner = "Pehle apni voice record karein ya audio file select karein.") }; return }
+                runCatching { audioPlayer.prepare(rec.filePath, s.mediaPlaybackSpeed) }.onFailure { e ->
+                    _uiState.update { it.copy(statusBanner = "Audio load error: ${e.localizedMessage}") }; return
+                }
+            }
+            SourceMode.YOUTUBE_LINK -> {
+                if (s.youtubeVideoId == null) { _uiState.update { it.copy(statusBanner = "Valid YouTube video link paste karein.") }; return }
+            }
+            else -> {
+                if (s.passageText.trim().isEmpty()) { _uiState.update { it.copy(statusBanner = "Please scan or enter a passage first.") }; return }
+                dictationEngine.configureLanguage(s.language, s.selectedVoiceName)
+                dictationEngine.preparePassage(s.passageText.trim(), s.selectedWpm)
+            }
+        }
         timerJob?.cancel()
-        val s = _uiState.value
         val cMin = if (s.preset == ExamPreset.CUSTOM) 15 else if (s.language == DictationLanguage.HINDI) s.preset.transcriptionMinutesHi else s.preset.transcriptionMinutesEn
-        dictationEngine.configureLanguage(s.language, s.selectedVoiceName)
-        dictationEngine.preparePassage(text, s.selectedWpm)
-        db.saveDraft("", text)
+        db.saveDraft("", s.passageText)
         _uiState.update { it.copy(activeTab = AppTab.PRACTICE, typedText = "", isTimerRunning = false, elapsedTypingSec = 0, countdownRemainingSec = cMin * 60, statusBanner = null) }
     }
 
@@ -532,9 +945,13 @@ class StenoViewModel(application: Application) : AndroidViewModel(application) {
     private fun pauseTypingTimer() { timerJob?.cancel(); timerJob = null; _uiState.update { it.copy(isTimerRunning = false) } }
 
     fun submitTest() {
-        dictationEngine.stop(); pauseTypingTimer()
+        dictationEngine.stop(); audioPlayer.stop(); pauseTypingTimer()
         val s = _uiState.value
-        val dictSec = (s.dictationProgress.elapsedDictationMs / 1000L).toInt()
+        val dictSec = when (s.sourceMode) {
+            SourceMode.VOICE_RECORDING -> (s.audioPlaybackState.positionMs / 1000L).toInt()
+            SourceMode.YOUTUBE_LINK -> s.elapsedTypingSec
+            else -> (s.dictationProgress.elapsedDictationMs / 1000L).toInt()
+        }
         viewModelScope.launch {
             val ev = withContext(Dispatchers.Default) {
                 EvaluationEngine.evaluate(s.passageText, s.typedText, s.preset, s.language, s.sourceMode, s.selectedWpm, dictSec, s.elapsedTypingSec.coerceAtLeast(1))
@@ -566,7 +983,11 @@ class StenoViewModel(application: Application) : AndroidViewModel(application) {
         "महोदय, मैं आपका ध्यान देश में डिजिटल शिक्षा के बढ़ते महत्व की ओर आकर्षित करना चाहता हूँ। ग्रामीण और शहरी क्षेत्रों के बीच तकनीकी अंतर को समाप्त करने के लिए हमें निरंतर प्रयास करने होंगे।\n\nसरकार द्वारा प्रारंभ की गई विभिन्न योजनाओं से विद्यार्थियों को घर बैठे गुणवत्तापूर्ण अध्ययन सामग्री प्राप्त हो रही है। यदि हम सभी मिलकर इस दिशा में कार्य करें, तो आने वाले वर्षों में भारत ज्ञान आधारित अर्थव्यवस्था के रूप में और अधिक सशक्त होगा।"
     else "Honourable Speaker Sir, I rise to draw the attention of this House toward the rapid transformation taking place in public administration and digital governance across the nation. Timely delivery of citizen services depends upon transparency, accountability, and continuous skill development among government personnel.\n\nIn recent years, structured recruitment and rigorous proficiency examinations have strengthened institutional efficiency. It is imperative that aspiring stenographers cultivate both accuracy and composure so that official records remain faithful, clear, and free from ambiguity."
 
-    override fun onCleared() { timerJob?.cancel(); dictationEngine.shutdown(); ocrExtractor.close(); db.close(); super.onCleared() }
+    override fun onCleared() {
+        timerJob?.cancel(); recTimerJob?.cancel()
+        dictationEngine.shutdown(); audioPlayer.release(); ocrExtractor.close(); db.close()
+        super.onCleared()
+    }
 }
 F
 
@@ -591,19 +1012,24 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.*
 import com.sscsteno.simulator.eval.EvaluationEngine
 import com.sscsteno.simulator.model.*
+import com.sscsteno.simulator.youtube.YouTubeDictationPlayer
 import java.text.SimpleDateFormat
 import java.util.*
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun StenoAppRoot(state: StenoUiState, vm: StenoViewModel, onPickGallery: () -> Unit, onCaptureCamera: () -> Unit) {
+fun StenoAppRoot(
+    state: StenoUiState, vm: StenoViewModel,
+    onPickGallery: () -> Unit, onCaptureCamera: () -> Unit,
+    onStartRecordingWithPerm: () -> Unit, onImportAudio: () -> Unit
+) {
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
                     Column {
                         Text("SSC Steno Simulator", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                        Text("${state.preset.title} • ${state.selectedWpm} WPM", fontSize = 12.sp, color = Color(0xFFCBD5E1))
+                        Text("${state.preset.title} • ${state.sourceMode.label}", fontSize = 12.sp, color = Color(0xFFCBD5E1))
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF0F172A), titleContentColor = Color.White, actionIconContentColor = Color.White),
@@ -623,7 +1049,7 @@ fun StenoAppRoot(state: StenoUiState, vm: StenoViewModel, onPickGallery: () -> U
                 }
             }
             when (state.activeTab) {
-                AppTab.HOME -> HomeSetupScreen(state, vm, onPickGallery, onCaptureCamera)
+                AppTab.HOME -> HomeSetupScreen(state, vm, onPickGallery, onCaptureCamera, onStartRecordingWithPerm, onImportAudio)
                 AppTab.OCR_PREVIEW -> OcrPreviewScreen(state, vm, onPickGallery, onCaptureCamera)
                 AppTab.PRACTICE -> PracticeScreen(state, vm)
                 AppTab.RESULT -> ResultAnalysisScreen(state, vm)
@@ -634,62 +1060,182 @@ fun StenoAppRoot(state: StenoUiState, vm: StenoViewModel, onPickGallery: () -> U
 }
 
 @Composable
-private fun HomeSetupScreen(state: StenoUiState, vm: StenoViewModel, onPickGallery: () -> Unit, onCaptureCamera: () -> Unit) {
+private fun HomeSetupScreen(
+    state: StenoUiState, vm: StenoViewModel,
+    onPickGallery: () -> Unit, onCaptureCamera: () -> Unit,
+    onStartRecordingWithPerm: () -> Unit, onImportAudio: () -> Unit
+) {
+    var showOptionalRef by remember { mutableStateOf(false) }
+
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)), shape = RoundedCornerShape(16.dp)) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.DocumentScanner, null, tint = Color(0xFF38BDF8))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Image to AI Dictation (OCR)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                }
-                Text("Scan printed English or Hindi passages using camera or gallery (multi-page supported).", color = Color(0xFFCBD5E1), fontSize = 13.sp)
-                if (state.isOcrRunning) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                state.ocrError?.let { Text(it, color = Color(0xFFFCA5A5), fontSize = 12.sp) }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    Button(onClick = onCaptureCamera, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7))) {
-                        Icon(Icons.Default.CameraAlt, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Camera")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            val isAi = state.sourceMode != SourceMode.VOICE_RECORDING && state.sourceMode != SourceMode.YOUTUBE_LINK
+            Button(
+                onClick = { if (!isAi) vm.selectSourceMode(SourceMode.IMAGE_OCR) },
+                colors = ButtonDefaults.buttonColors(containerColor = if (isAi) Color(0xFF0F172A) else Color(0xFFE2E8F0), contentColor = if (isAi) Color.White else Color(0xFF334155)),
+                contentPadding = PaddingValues(6.dp), modifier = Modifier.weight(1f)
+            ) { Text("AI / OCR", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+
+            Button(
+                onClick = { vm.selectSourceMode(SourceMode.VOICE_RECORDING) },
+                colors = ButtonDefaults.buttonColors(containerColor = if (state.sourceMode == SourceMode.VOICE_RECORDING) Color(0xFF0284C7) else Color(0xFFE2E8F0), contentColor = if (state.sourceMode == SourceMode.VOICE_RECORDING) Color.White else Color(0xFF334155)),
+                contentPadding = PaddingValues(6.dp), modifier = Modifier.weight(1f)
+            ) { Text("My Voice", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+
+            Button(
+                onClick = { vm.selectSourceMode(SourceMode.YOUTUBE_LINK) },
+                colors = ButtonDefaults.buttonColors(containerColor = if (state.sourceMode == SourceMode.YOUTUBE_LINK) Color(0xFFDC2626) else Color(0xFFE2E8F0), contentColor = if (state.sourceMode == SourceMode.YOUTUBE_LINK) Color.White else Color(0xFF334155)),
+                contentPadding = PaddingValues(6.dp), modifier = Modifier.weight(1f)
+            ) { Text("YouTube", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+        }
+
+        when (state.sourceMode) {
+            SourceMode.VOICE_RECORDING -> {
+                SectionCard("Apni Voice Record Karein ya Audio File Chunein") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = { if (state.isRecordingAudio) vm.stopVoiceRecording() else onStartRecordingWithPerm() },
+                            colors = ButtonDefaults.buttonColors(containerColor = if (state.isRecordingAudio) Color(0xFFDC2626) else Color(0xFF0F172A)),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(if (state.isRecordingAudio) Icons.Default.Stop else Icons.Default.Mic, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (state.isRecordingAudio) "Stop (%02d:%02d)".format(state.recordingSeconds / 60, state.recordingSeconds % 60) else "Record Voice")
+                        }
+                        OutlinedButton(onClick = onImportAudio, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Default.AudioFile, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp)); Text("Audio File")
+                        }
                     }
-                    Button(onClick = onPickGallery, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0EA5E9))) {
-                        Icon(Icons.Default.PhotoLibrary, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Gallery")
+                    if (state.savedRecordings.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Text("Saved Voice / Audio Files:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        state.savedRecordings.take(6).forEach { rec ->
+                            val sel = state.selectedRecording?.id == rec.id
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)
+                                    .background(if (sel) Color(0xFFE0F2FE) else Color(0xFFF8FAFC), RoundedCornerShape(8.dp))
+                                    .clickable { vm.selectRecording(rec) }.padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("${if (sel) "✓ " else ""}${rec.displayName} (%02d:%02d)".format(rec.durationSec / 60, rec.durationSec % 60), fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                IconButton(onClick = { vm.deleteRecording(rec) }, modifier = Modifier.size(28.dp)) { Icon(Icons.Default.Delete, null, tint = Color.Gray, modifier = Modifier.size(16.dp)) }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    SpeedRow(state.mediaPlaybackSpeed) { vm.setMediaPlaybackSpeed(it) }
+                    TextButton(onClick = { showOptionalRef = !showOptionalRef }) {
+                        Text(if (showOptionalRef) "Hide Reference Text" else "+ Optional Reference Text (Accuracy check ke liye)")
+                    }
+                    if (showOptionalRef) {
+                        OutlinedTextField(value = state.passageText, onValueChange = { vm.updatePassageText(it) }, label = { Text("Reference Transcript") }, minLines = 2, maxLines = 4, modifier = Modifier.fillMaxWidth())
                     }
                 }
-                if (state.ocrPages.isNotEmpty()) {
-                    OutlinedButton(onClick = { vm.selectTab(AppTab.OCR_PREVIEW) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Preview Scanned Text (${state.ocrPages.size} page(s))", color = Color(0xFF38BDF8))
+            }
+
+            SourceMode.YOUTUBE_LINK -> {
+                SectionCard("YouTube Video ki Asli Audio se Dictation") {
+                    Text("Neeche YouTube link paste karein — next screen par asli YouTube video ki audio hi chalegi (AI voice nahi bolegi).", fontSize = 12.sp, color = Color(0xFF475569))
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = state.youtubeUrlInput, onValueChange = { vm.updateYoutubeUrl(it) },
+                        label = { Text("YouTube Video Link Yahan Paste Karein") },
+                        placeholder = { Text("https://youtu.be/... ya https://youtube.com/watch?v=...") },
+                        singleLine = true, modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    if (state.youtubeVideoId != null) {
+                        Text("✓ YouTube Video Ready (ID: ${state.youtubeVideoId})", color = Color(0xFF059669), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    } else if (state.youtubeUrlInput.isNotBlank()) {
+                        Text("Valid YouTube link paste karein", color = Color(0xFFDC2626), fontSize = 12.sp)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    SpeedRow(state.mediaPlaybackSpeed) { vm.setMediaPlaybackSpeed(it) }
+                    TextButton(onClick = { showOptionalRef = !showOptionalRef }) {
+                        Text(if (showOptionalRef) "Hide Reference Text" else "+ Optional Reference Text (Accuracy check ke liye)")
+                    }
+                    if (showOptionalRef) {
+                        OutlinedTextField(value = state.passageText, onValueChange = { vm.updatePassageText(it) }, label = { Text("Reference Transcript") }, minLines = 2, maxLines = 4, modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            }
+
+            else -> {
+                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)), shape = RoundedCornerShape(16.dp)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.DocumentScanner, null, tint = Color(0xFF38BDF8))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Image to AI Dictation (OCR)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        }
+                        Text("Scan printed English/Hindi passages (Camera or Gallery).", color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                        if (state.isOcrRunning) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        state.ocrError?.let { Text(it, color = Color(0xFFFCA5A5), fontSize = 12.sp) }
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                            Button(onClick = onCaptureCamera, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7))) {
+                                Icon(Icons.Default.CameraAlt, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Camera")
+                            }
+                            Button(onClick = onPickGallery, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0EA5E9))) {
+                                Icon(Icons.Default.PhotoLibrary, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Gallery")
+                            }
+                        }
+                        if (state.ocrPages.isNotEmpty()) {
+                            OutlinedButton(onClick = { vm.selectTab(AppTab.OCR_PREVIEW) }, modifier = Modifier.fillMaxWidth()) {
+                                Text("Preview Scanned Text (${state.ocrPages.size} page(s))", color = Color(0xFF38BDF8))
+                            }
+                        }
+                    }
+                }
+
+                SectionCard("Passage Text") {
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(SourceMode.IMAGE_OCR, SourceMode.CUSTOM_TEXT, SourceMode.SAMPLE_PASSAGE).forEach { m ->
+                            FilterChip(selected = state.sourceMode == m, onClick = { vm.selectSourceMode(m) }, label = { Text(m.label) })
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = state.passageText, onValueChange = { vm.updatePassageText(it) },
+                        label = { Text("Passage (${EvaluationEngine.countWords(state.passageText)} words)") },
+                        minLines = 4, maxLines = 8, modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                SectionCard("Language & AI Voice") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        DictationLanguage.entries.forEach { lang -> FilterChip(selected = state.language == lang, onClick = { vm.selectLanguage(lang) }, label = { Text(lang.label) }) }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    var exp by remember { mutableStateOf(false) }
+                    val vLabel = state.availableVoices.firstOrNull { it.name == state.selectedVoiceName }?.displayName ?: state.availableVoices.firstOrNull()?.displayName ?: "Default Voice"
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            OutlinedButton(onClick = { exp = true }, modifier = Modifier.fillMaxWidth()) { Text(vLabel, maxLines = 1) }
+                            DropdownMenu(expanded = exp, onDismissRequest = { exp = false }) {
+                                state.availableVoices.forEach { v -> DropdownMenuItem(text = { Text(v.displayName) }, onClick = { vm.selectVoice(v.name); exp = false }) }
+                            }
+                        }
+                        IconButton(onClick = { vm.testVoice() }) { Icon(Icons.Default.VolumeUp, "Test Voice") }
                     }
                 }
             }
         }
-        SectionCard("Language & Voice") {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                DictationLanguage.entries.forEach { lang -> FilterChip(selected = state.language == lang, onClick = { vm.selectLanguage(lang) }, label = { Text(lang.label) }) }
-            }
-            Spacer(Modifier.height(8.dp))
-            var exp by remember { mutableStateOf(false) }
-            val vLabel = state.availableVoices.firstOrNull { it.name == state.selectedVoiceName }?.displayName ?: state.availableVoices.firstOrNull()?.displayName ?: "Default Voice"
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(modifier = Modifier.weight(1f)) {
-                    OutlinedButton(onClick = { exp = true }, modifier = Modifier.fillMaxWidth()) { Text(vLabel, maxLines = 1) }
-                    DropdownMenu(expanded = exp, onDismissRequest = { exp = false }) {
-                        state.availableVoices.forEach { v -> DropdownMenuItem(text = { Text(v.displayName) }, onClick = { vm.selectVoice(v.name); exp = false }) }
-                    }
-                }
-                IconButton(onClick = { vm.testVoice() }) { Icon(Icons.Default.VolumeUp, "Test Voice") }
-            }
-        }
-        SectionCard("SSC Mode & True WPM Speed") {
+
+        SectionCard("SSC Mode & Timer Settings") {
             Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ExamPreset.entries.forEach { p -> FilterChip(selected = state.preset == p, onClick = { vm.selectPreset(p) }, label = { Text(p.title) }) }
             }
-            Spacer(Modifier.height(8.dp))
-            Text("Dictation Speed (Word-Paced):", fontWeight = FontWeight.Medium, fontSize = 13.sp)
-            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(70, 80, 90, 100).forEach { w -> FilterChip(selected = !state.isCustomWpm && state.selectedWpm == w, onClick = { vm.selectPresetWpm(w) }, label = { Text("$w WPM") }) }
-                FilterChip(selected = state.isCustomWpm, onClick = { vm.enableCustomWpm(state.customWpmInput) }, label = { Text("Custom") })
-            }
-            if (state.isCustomWpm) {
-                OutlinedTextField(value = state.customWpmInput, onValueChange = { vm.enableCustomWpm(it) }, label = { Text("Custom WPM (40-160)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.fillMaxWidth())
+            if (state.sourceMode != SourceMode.VOICE_RECORDING && state.sourceMode != SourceMode.YOUTUBE_LINK) {
+                Spacer(Modifier.height(8.dp))
+                Text("AI Dictation Speed (Word-Paced):", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(70, 80, 90, 100).forEach { w -> FilterChip(selected = !state.isCustomWpm && state.selectedWpm == w, onClick = { vm.selectPresetWpm(w) }, label = { Text("$w WPM") }) }
+                    FilterChip(selected = state.isCustomWpm, onClick = { vm.enableCustomWpm(state.customWpmInput) }, label = { Text("Custom") })
+                }
+                if (state.isCustomWpm) {
+                    OutlinedTextField(value = state.customWpmInput, onValueChange = { vm.enableCustomWpm(it) }, label = { Text("Custom WPM (40-160)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.fillMaxWidth())
+                }
             }
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
@@ -698,238 +1244,4 @@ private fun HomeSetupScreen(state: StenoUiState, vm: StenoViewModel, onPickGalle
                     TimerMode.entries.forEach { tm -> FilterChip(selected = state.timerMode == tm, onClick = { vm.selectTimerMode(tm) }, label = { Text(tm.label) }) }
                 }
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Exam Simulation (Disable Replay)", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    Text("Locks Pause, Sentence & Paragraph Replay", fontSize = 11.sp, color = Color.Gray)
-                }
-                Switch(checked = state.examLockReplay, onCheckedChange = { vm.toggleExamLockReplay(it) })
-            }
-        }
-        SectionCard("Passage Source") {
-            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SourceMode.entries.forEach { m -> FilterChip(selected = state.sourceMode == m, onClick = { vm.selectSourceMode(m) }, label = { Text(m.label) }) }
-            }
-            Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
-                value = state.passageText, onValueChange = { vm.updatePassageText(it) },
-                label = { Text("Passage (${EvaluationEngine.countWords(state.passageText)} words)") },
-                minLines = 4, maxLines = 8, modifier = Modifier.fillMaxWidth()
-            )
-        }
-        Button(onClick = { vm.beginPracticeSession() }, enabled = state.passageText.isNotBlank(), modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(12.dp)) {
-            Icon(Icons.Default.PlayArrow, null); Spacer(Modifier.width(8.dp)); Text("Start Skill Test (${state.selectedWpm} WPM)", fontWeight = FontWeight.Bold)
-        }
-    }
-}
-
-@Composable
-private fun OcrPreviewScreen(state: StenoUiState, vm: StenoViewModel, onPickGallery: () -> Unit, onCaptureCamera: () -> Unit) {
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("OCR Text Preview (${state.ocrPages.size} page(s), ${EvaluationEngine.countWords(state.passageText)} words)", fontWeight = FontWeight.Bold, fontSize = 17.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onCaptureCamera, modifier = Modifier.weight(1f)) { Text("Add Camera Page") }
-            OutlinedButton(onClick = onPickGallery, modifier = Modifier.weight(1f)) { Text("Add Gallery") }
-        }
-        if (state.ocrPages.isNotEmpty()) {
-            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                state.ocrPages.forEachIndexed { i, p -> InputChip(selected = false, onClick = { vm.removeOcrPage(p.id) }, label = { Text("Page ${i + 1} (${p.wordCount}w) ✕") }) }
-                TextButton(onClick = { vm.clearOcrPages() }) { Text("Clear") }
-            }
-        }
-        OutlinedTextField(value = state.passageText, onValueChange = { vm.updatePassageText(it) }, label = { Text("Extracted Passage (Verify Before Start)") }, modifier = Modifier.fillMaxWidth().weight(1f))
-        Button(onClick = { vm.beginPracticeSession() }, enabled = state.passageText.isNotBlank(), modifier = Modifier.fillMaxWidth().height(50.dp)) {
-            Text("Hide Passage & Start Dictation (${state.selectedWpm} WPM)")
-        }
-    }
-}
-
-@Composable
-private fun PracticeScreen(state: StenoUiState, vm: StenoViewModel) {
-    val prog = state.dictationProgress
-    val sec = if (state.timerMode == TimerMode.COUNTDOWN) state.countdownRemainingSec else state.elapsedTypingSec
-    Column(modifier = Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Original Passage Hidden", color = Color(0xFF38BDF8), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    Text("${state.timerMode.label}: %02d:%02d".format(sec / 60, sec % 60), color = Color.White, fontWeight = FontWeight.Bold)
-                }
-                LinearProgressIndicator(progress = { if (prog.totalWords > 0) (prog.spokenWordsSoFar.toFloat() / prog.totalWords).coerceIn(0f, 1f) else 0f }, modifier = Modifier.fillMaxWidth())
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("${prog.status.name} • ${prog.spokenWordsSoFar}/${prog.totalWords} words", color = Color(0xFFCBD5E1), fontSize = 11.sp)
-                    Text("Target: ${state.selectedWpm} | Live: ${"%.0f".format(prog.measuredEffectiveWpm)} WPM", color = Color(0xFFCBD5E1), fontSize = 11.sp)
-                }
-            }
-        }
-        Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            val speaking = prog.status == DictationStatus.SPEAKING
-            Button(onClick = { if (speaking) vm.pauseDictation() else vm.startOrResumeDictation() }, enabled = !speaking || !state.examLockReplay) {
-                Text(if (speaking) "Pause" else if (prog.status == DictationStatus.PAUSED) "Resume" else "Start Dictation")
-            }
-            OutlinedButton(onClick = { vm.replayPreviousSentence() }, enabled = !state.examLockReplay) { Text("Prev Sentence") }
-            OutlinedButton(onClick = { vm.repeatPreviousParagraph() }, enabled = !state.examLockReplay) { Text("Prev Paragraph") }
-            OutlinedButton(onClick = { vm.restartDictation() }, enabled = !state.examLockReplay) { Text("Restart") }
-            OutlinedButton(onClick = { vm.stopDictation() }) { Text("Stop") }
-        }
-        OutlinedTextField(
-            value = state.typedText, onValueChange = { vm.onTypedTextChanged(it) },
-            label = { Text("Type while listening (Auto-saved • ${EvaluationEngine.countWords(state.typedText)} words)") },
-            placeholder = { Text("Start typing everything you hear...") }, modifier = Modifier.fillMaxWidth().weight(1f)
-        )
-        Button(onClick = { vm.submitTest() }, modifier = Modifier.fillMaxWidth().height(48.dp), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669))) {
-            Text("Submit & Evaluate Transcription", fontWeight = FontWeight.Bold)
-        }
-    }
-}
-
-@Composable
-private fun ResultAnalysisScreen(state: StenoUiState, vm: StenoViewModel) {
-    val r = state.lastResult ?: return
-    val ok = r.errorPercentage <= r.preset.allowedErrorUrPercent
-    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Card(colors = CardDefaults.cardColors(containerColor = if (ok) Color(0xFFECFDF5) else Color(0xFFFEF2F2))) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text(if (ok) "Qualifying Accuracy (${r.preset.title})" else "Above ${r.preset.allowedErrorUrPercent}% Error Limit", fontWeight = FontWeight.Bold, color = if (ok) Color(0xFF065F46) else Color(0xFF991B1B))
-                Text("Accuracy: ${"%.2f".format(r.accuracyPercentage)}% | Error: ${"%.2f".format(r.errorPercentage)}% | Net: ${"%.1f".format(r.netWpm)} WPM", fontSize = 13.sp)
-            }
-        }
-        SectionCard("Detailed Statistics") {
-            listOf(
-                "Selected Speed" to "${r.selectedWpm} WPM",
-                "Dictation Duration" to "%02d:%02d".format(r.dictationDurationSec / 60, r.dictationDurationSec % 60),
-                "Typing Duration" to "%02d:%02d".format(r.typingDurationSec / 60, r.typingDurationSec % 60),
-                "Words Dictated" to "${r.totalWordsDictated}", "Words Typed" to "${r.totalWordsTyped}",
-                "Correct Words" to "${r.correctWords}", "Wrong Words" to "${r.wrongWords}",
-                "Missing Words" to "${r.missingWords}", "Extra Words" to "${r.extraWords}",
-                "Error %" to "${"%.2f".format(r.errorPercentage)}%", "Accuracy %" to "${"%.2f".format(r.accuracyPercentage)}%",
-                "Gross WPM" to "${"%.1f".format(r.grossWpm)} WPM", "Net WPM" to "${"%.1f".format(r.netWpm)} WPM"
-            ).forEach { (k, v) ->
-                Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(k, fontSize = 13.sp, color = Color(0xFF475569)); Text(v, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                }
-                HorizontalDivider(color = Color(0xFFE2E8F0))
-            }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-            Button(onClick = { vm.exportReportPdf(r) }, modifier = Modifier.weight(1f)) { Text("Report PDF") }
-            OutlinedButton(onClick = { vm.exportTypedPdf(r) }, modifier = Modifier.weight(1f)) { Text("Typed PDF") }
-        }
-        SectionCard("Mistake Highlighting") {
-            val ann = buildAnnotatedString {
-                r.diffTokens.forEach { t ->
-                    when (t.status) {
-                        DiffStatus.CORRECT -> append(t.actual ?: t.expected ?: "")
-                        DiffStatus.WRONG -> withStyle(SpanStyle(color = Color(0xFFB91C1C), background = Color(0xFFFEE2E2), fontWeight = FontWeight.Bold)) { append("[${t.actual} ≠ ${t.expected}]") }
-                        DiffStatus.MISSING -> withStyle(SpanStyle(color = Color(0xFFB45309), background = Color(0xFFFEF3C7), textDecoration = TextDecoration.Underline)) { append("[missing: ${t.expected}]") }
-                        DiffStatus.EXTRA -> withStyle(SpanStyle(color = Color(0xFF7E22CE), textDecoration = TextDecoration.LineThrough)) { append(t.actual ?: "") }
-                    }
-                    append(" ")
-                }
-            }
-            Text(ann, fontSize = 14.sp, lineHeight = 22.sp)
-        }
-    }
-}
-
-@Composable
-private fun DashboardScreen(state: StenoUiState, vm: StenoViewModel) {
-    val h = state.history
-    val avgAcc = if (h.isNotEmpty()) h.map { it.accuracyPercentage }.average() else 0.0
-    val avgNet = if (h.isNotEmpty()) h.map { it.netWpm }.average() else 0.0
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Performance Dashboard (Offline Saved)", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            StatTile("Tests", "${h.size}", Modifier.weight(1f))
-            StatTile("Avg Acc", "${"%.1f".format(avgAcc)}%", Modifier.weight(1f))
-            StatTile("Avg Net WPM", "${"%.1f".format(avgNet)}", Modifier.weight(1f))
-        }
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(h, key = { it.id }) { item ->
-                val d = SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date(item.timestampMillis))
-                Card(modifier = Modifier.fillMaxWidth().clickable { vm.openHistoryResult(item) }, colors = CardDefaults.cardColors(containerColor = Color.White)) {
-                    Row(modifier = Modifier.padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("${item.preset.title} • ${item.selectedWpm} WPM", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                            Text("$d • Acc: ${"%.1f".format(item.accuracyPercentage)}% • Net: ${"%.1f".format(item.netWpm)} WPM", fontSize = 12.sp, color = Color(0xFF475569))
-                        }
-                        IconButton(onClick = { vm.deleteHistoryItem(item.id) }) { Icon(Icons.Default.Delete, "Delete", tint = Color(0xFF94A3B8)) }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun StatTile(label: String, value: String, modifier: Modifier = Modifier) {
-    Card(modifier = modifier, colors = CardDefaults.cardColors(containerColor = Color.White)) {
-        Column(modifier = Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(value, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF0F172A))
-            Text(label, fontSize = 11.sp, color = Color(0xFF64748B))
-        }
-    }
-}
-
-@Composable
-private fun SectionCard(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(14.dp)) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Text(title, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Color(0xFF0F172A))
-            Spacer(Modifier.height(8.dp)); content()
-        }
-    }
-}
-F
-
-cat << 'F' > app/src/main/java/com/sscsteno/simulator/MainActivity.kt
-package com.sscsteno.simulator
-
-import android.Manifest
-import android.content.pm.PackageManager
-import android.os.Bundle
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.core.content.ContextCompat
-import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
-import androidx.lifecycle.viewmodel.compose.viewModel
-import com.sscsteno.simulator.ui.StenoAppRoot
-import com.sscsteno.simulator.ui.StenoViewModel
-
-class MainActivity : ComponentActivity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
-        installSplashScreen()
-        super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        setContent {
-            MaterialTheme {
-                val vm: StenoViewModel = viewModel()
-                val state by vm.uiState.collectAsState()
-                val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { vm.onGalleryImagesPicked(it) }
-                val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { vm.onCameraImageCaptured(it) }
-                val camPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-                    if (ok) camera.launch(vm.createCameraCaptureUri())
-                }
-                StenoAppRoot(
-                    state = state, vm = vm,
-                    onPickGallery = { gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                    onCaptureCamera = {
-                        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                            camera.launch(vm.createCameraCaptureUri())
-                        } else camPerm.launch(Manifest.permission.CAMERA)
-                    }
-                )
-            }
-        }
-    }
-}
-F
-
-echo "PART 2 DONE!"
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.
