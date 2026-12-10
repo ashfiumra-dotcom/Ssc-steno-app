@@ -13,8 +13,14 @@ jobs:
       - name: Generate App Project Files
         run: |
           bash part1.sh
-          bash part2.sh
-          bash part3.sh
+          bash k1.sh
+          bash k2.sh
+          bash k3.sh
+          bash k4.sh
+          bash k5.sh
+          bash k6b.sh
+          bash k7.sh
+          bash k8.sh
       - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
