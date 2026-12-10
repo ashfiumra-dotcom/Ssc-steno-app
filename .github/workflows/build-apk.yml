@@ -18,7 +18,7 @@ jobs:
           bash k3.sh
           bash k4.sh
           bash k5.sh
-          bash k6b.sh
+          bash k6.sh
           bash k7.sh
           bash k8.sh
       - uses: actions/setup-java@v4
